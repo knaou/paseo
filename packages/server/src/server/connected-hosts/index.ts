@@ -7,10 +7,12 @@ import { z } from "zod";
 import {
   createHostClient,
   createHostChannelTransport,
+  createHostTransportFactory,
   parseHostTarget,
   HostTransportBudget,
 } from "@getpaseo/client/node";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
+import type { DaemonTransportFactory } from "@getpaseo/client/internal/daemon-client-transport-types";
 import {
   HostSummarySchema,
   HostAddSchema,
@@ -20,8 +22,23 @@ import {
   type HostAdd,
   type HostUpdate,
 } from "@getpaseo/protocol/hosts";
-import type { DaemonPermission, WSHelloMessage } from "@getpaseo/protocol/messages";
+import {
+  WSTunnelHelloMessageSchema,
+  type DaemonPermission,
+  type HelloClientPlatform,
+  type WSHelloMessage,
+} from "@getpaseo/protocol/messages";
 import { webSocketProxyAgent } from "../network/index.js";
+
+function resolveNodeHostOs(platform: NodeJS.Platform): {
+  platform: HelloClientPlatform;
+  osName?: string;
+} {
+  if (platform === "darwin") return { platform: "macos", osName: "macOS" };
+  if (platform === "linux") return { platform: "linux", osName: "Linux" };
+  if (platform === "win32") return { platform: "windows", osName: "Windows" };
+  return { platform: "unknown" };
+}
 
 export class HostError extends Error {
   constructor(
@@ -41,6 +58,9 @@ export interface HostActor {
 interface Live {
   client: DaemonClient;
   accepted: boolean;
+  version: string | null;
+  permissions?: DaemonPermission[];
+  connectedAt: string | null;
   stop(): void;
 }
 interface Route {
@@ -60,7 +80,7 @@ export class ConnectedHosts {
   private closed = false;
   constructor(
     private readonly home: string,
-    private readonly self: HostDirectory["self"],
+    private readonly self: HostDirectory["self"] & { version?: string },
   ) {
     this.ready = this.load();
     void this.ready.catch(() => {});
@@ -84,8 +104,8 @@ export class ConnectedHosts {
   async list(): Promise<HostDirectory> {
     await this.ready;
     return {
-      self: { ...this.self },
-      hosts: this.rows.map(({ connection: _secret, ...row }) => structuredClone(row)),
+      self: { serverId: this.self.serverId, label: this.self.label },
+      hosts: this.rows.map((row) => this.summary(row)),
     };
   }
   observe(changed: () => void): () => void {
@@ -116,7 +136,17 @@ export class ConnectedHosts {
   }
   private summary(row: Saved): HostSummary {
     const { connection: _secret, ...summary } = row;
-    return structuredClone(summary);
+    const live = this.live.get(row.registrationId);
+    const enriched =
+      live?.accepted && row.status === "online"
+        ? {
+            ...summary,
+            ...(live.version !== null ? { version: live.version } : {}),
+            ...(live.permissions ? { permissions: [...live.permissions] } : {}),
+            ...(live.connectedAt ? { connectedAt: live.connectedAt } : {}),
+          }
+        : summary;
+    return structuredClone(enriched);
   }
   add(input: HostAdd, actor: HostActor): Promise<HostSummary> {
     return this.mutate(async () => {
@@ -235,23 +265,41 @@ export class ConnectedHosts {
       if (route.registrationId === id)
         route.close(code, "Host access was disabled, replaced or removed");
   }
-  private start(row: Saved): void {
+  private start(
+    row: Saved,
+    resume?: { failures: number; transports: DaemonTransportFactory },
+  ): void {
     if (!row.enabled || this.closed) return;
-    let stopped = false;
-    const client = createHostClient(
-      row.connection,
-      {
-        clientId: `host-link-${this.self.serverId}-${row.registrationId}`,
-        connectTimeoutMs: 10000,
+    const transports =
+      resume?.transports ??
+      createHostTransportFactory(row.connection, this.budget, {
         webSocketAgent: webSocketProxyAgent,
+      });
+    let stopped = false;
+    let attempts = resume?.failures ?? 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const { platform: hostPlatform, osName: hostOsName } = resolveNodeHostOs(process.platform);
+    const client = createHostClient(row.connection, {
+      clientId: `host-link-${this.self.serverId}-${row.registrationId}`,
+      connectTimeoutMs: 10000,
+      transportFactory: transports,
+      ...(this.self.version ? { appVersion: this.self.version } : {}),
+      clientInfo: {
+        name: this.self.label,
+        appKind: "daemon",
+        platform: hostPlatform,
+        ...(hostOsName ? { osName: hostOsName } : {}),
       },
-      this.budget,
-    );
+      hostLink: true,
+    });
     const live: Live = {
       client,
       accepted: false,
+      version: null,
+      connectedAt: null,
       stop: () => {
         stopped = true;
+        clearTimeout(retry);
         void client.close();
       },
     };
@@ -285,7 +333,7 @@ export class ConnectedHosts {
         if (info.features?.connectedHosts !== true || info.features?.hostMultiplexing !== true)
           throw new HostError(
             "unsupported_capability",
-            "Update the destination daemon to use connected hosts.",
+            "Update the destination daemon to use connected hosts; retrying automatically.",
           );
         // Pin and persist under the same writer as management to prevent discovery races.
         await this.mutate(async () => {
@@ -304,16 +352,25 @@ export class ConnectedHosts {
           if (stopped || client.getLastServerInfoMessage() !== info || !client.isConnected) return;
           Object.assign(row, next);
           live.accepted = true;
+          live.version = info.version ?? null;
+          live.permissions = info.permissions ? [...info.permissions] : undefined;
+          live.connectedAt = next.lastOnlineAt;
+          attempts = 0;
           this.changed();
         });
       } catch (error) {
         if (stopped) return;
-        row.status = "error";
-        row.error = connectionFailure(error, client.authFailureReason !== null) ?? {
+        row.error = connectionFailure(error, client.helloRejection !== null) ?? {
           code: "host_offline",
           message: "Host connection failed",
         };
-        row.nextRetryAt = null;
+        if (terminalFailures.has(row.error.code)) {
+          row.status = "error";
+          row.nextRetryAt = null;
+        } else {
+          stopped = true;
+          retry = this.scheduleAcceptanceRetry(row, attempts, transports);
+        }
         this.changed();
         await client.close();
       }
@@ -321,6 +378,9 @@ export class ConnectedHosts {
     client.subscribeConnectionStatus((state) => {
       if (stopped || row.status === "error") return;
       live.accepted = false;
+      live.version = null;
+      live.permissions = undefined;
+      live.connectedAt = null;
       if (state.status === "connected") {
         void accept();
         return;
@@ -329,18 +389,17 @@ export class ConnectedHosts {
         if (route.registrationId === row.registrationId) route.close();
       row.status = state.status === "connecting" ? "connecting" : "offline";
       row.nextRetryAt = state.status === "disconnected" ? (state.nextRetryAt ?? null) : null;
-      row.error =
-        state.status === "disconnected"
-          ? (connectionFailure(
-              Object.assign(new Error("Check the SSH configuration and daemon credentials"), {
-                code: state.failureCode,
-              }),
-              client.authFailureReason !== null,
-            ) ?? {
-              code: "host_offline",
-              message: "Cannot reach host. Check the connection; retrying automatically.",
-            })
-          : null;
+      if (state.status === "disconnected")
+        row.error = connectionFailure(
+          Object.assign(new Error("Check the SSH configuration and daemon credentials"), {
+            code: state.failureCode,
+          }),
+          client.helloRejection !== null,
+        ) ?? {
+          code: "host_offline",
+          message: "Cannot reach host. Check the connection; retrying automatically.",
+        };
+      else if (row.error?.code !== "unsupported_capability") row.error = null;
       if (row.error?.code === "authentication_failed") {
         row.status = "error";
         row.nextRetryAt = null;
@@ -351,6 +410,18 @@ export class ConnectedHosts {
     });
     void client.connect().catch(() => {});
   }
+  private scheduleAcceptanceRetry(
+    row: Saved,
+    failures: number,
+    transports: DaemonTransportFactory,
+  ): ReturnType<typeof setTimeout> {
+    const delay = acceptanceRetryDelayMs(failures);
+    row.status = "offline";
+    row.nextRetryAt = new Date(Date.now() + delay).toISOString();
+    const retry = setTimeout(() => this.start(row, { failures: failures + 1, transports }), delay);
+    retry.unref();
+    return retry;
+  }
   async openRoute(input: {
     serverId: string;
     scopeId: string;
@@ -358,7 +429,7 @@ export class ConnectedHosts {
     originSessionId: string;
     permissions: readonly DaemonPermission[];
     signal: AbortSignal;
-    frame(data: string | Uint8Array): void;
+    frame(data: string | Uint8Array): void | Promise<void>;
     ended(code: string, message: string): void;
   }): Promise<{ send(data: string | Uint8Array): void; close(): void }> {
     await this.ready;
@@ -473,7 +544,7 @@ export class ConnectedHosts {
           return;
         }
       }
-      input.frame(binary ? (data as Uint8Array) : String(data));
+      return input.frame(binary ? (data as Uint8Array) : String(data));
     });
     await ready;
     if (closed) throw new HostError("host_offline", "Host closed during connection");
@@ -482,6 +553,17 @@ export class ConnectedHosts {
       send: (data) => {
         const binary = typeof data !== "string";
         if (closed) throw new HostError("host_offline", "Host is offline");
+        if (
+          !helloSent &&
+          !binary &&
+          WSTunnelHelloMessageSchema.safeParse(JSON.parse(data)).success
+        ) {
+          // B redeems the ticket under this link's ceiling. A pinned B's identity when it
+          // accepted the link, so the tunnel's frames pass through without a server_info.
+          helloSent = true;
+          verified = true;
+          clearTimeout(timer);
+        }
         if (!helloSent) {
           if (binary) throw new HostError("invalid_message", "Expected hello");
           const hello = JSON.parse(data as string) as WSHelloMessage;
@@ -530,6 +612,20 @@ export class ConnectedHosts {
     this.listeners.clear();
   }
 }
+
+const ACCEPTANCE_RETRY_BASE_MS = 1500;
+const ACCEPTANCE_RETRY_MAX_MS = 30_000;
+
+function acceptanceRetryDelayMs(failures: number): number {
+  return Math.min(ACCEPTANCE_RETRY_BASE_MS * 2 ** failures, ACCEPTANCE_RETRY_MAX_MS);
+}
+
+const terminalFailures = new Set([
+  "server_id_mismatch",
+  "self_host",
+  "duplicate_host",
+  "authentication_failed",
+]);
 
 function connectionFailure(error: unknown, authenticationFailed: boolean): HostSummary["error"] {
   if (error instanceof HostError) return { code: error.code, message: error.message };

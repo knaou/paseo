@@ -132,6 +132,99 @@ export function claudeAndCodexReports(): UsageReportEntry[] {
   ];
 }
 
+/**
+ * Four accounts with numbered fields beside their windows, shaped like the built-in sources report
+ * them: Claude's extra usage spend, Codex credits, OpenRouter spend, and Cursor's plan spend.
+ */
+export function usageReportsWithBalances(): UsageReportEntry[] {
+  const [claude, codex] = claudeAndCodexReports();
+  const fetchedAt = new Date().toISOString();
+  return [
+    withNumberedFields(claude!, {
+      balances: [
+        {
+          id: "extra_usage_monthly",
+          label: "Extra usage",
+          shortLabel: "extra",
+          used: 14,
+          remaining: 36,
+          limit: 50,
+          unit: "usd",
+        },
+      ],
+      details: [{ id: "extra_usage", label: "Extra usage", value: "Enabled" }],
+    }),
+    withNumberedFields(codex!, {
+      balances: [
+        { id: "credits", label: "Credits", shortLabel: "cr", remaining: 420, unit: "credits" },
+      ],
+    }),
+    {
+      id: "openrouter:key",
+      account: { label: "API key spend" },
+      fetchedAt,
+      sourceId: "openrouter",
+      sourceLabel: "OpenRouter",
+      report: {
+        status: "available",
+        windows: [],
+        balances: [
+          {
+            id: "spend_daily",
+            label: "Spent today (UTC)",
+            shortLabel: "today",
+            used: 1.25,
+            unit: "usd",
+          },
+          {
+            id: "spend_monthly",
+            label: "Spent this month (UTC)",
+            shortLabel: "mo",
+            used: 38,
+            unit: "usd",
+          },
+        ],
+      },
+    },
+    {
+      id: "cursor:default",
+      account: { label: "dev@example.com" },
+      fetchedAt,
+      sourceId: "cursor",
+      sourceLabel: "Cursor",
+      icon: sourceIcon("cursor-usage-source"),
+      report: {
+        status: "available",
+        windows: [
+          { id: "plan_usage", label: "Total", shortLabel: "mo", summary: true, usedPct: 47 },
+        ],
+        balances: [
+          {
+            id: "plan_usage",
+            label: "Plan usage",
+            shortLabel: "",
+            used: 23.5,
+            limit: 50,
+            unit: "usd",
+          },
+        ],
+      },
+    },
+  ];
+}
+
+function withNumberedFields(
+  entry: UsageReportEntry,
+  fields: { balances: AvailableBalances; details?: AvailableDetails },
+): UsageReportEntry {
+  if (entry.report.status !== "available") return entry;
+  return { ...entry, report: { ...entry.report, ...fields } };
+}
+
+type AvailableReport = Extract<UsageReportEntry["report"], { status: "available" }>;
+type AvailableBalances = NonNullable<AvailableReport["balances"]>;
+type AvailableDetails = NonNullable<AvailableReport["details"]>;
+
 /** The first visible match: the shell keeps a compact copy of the sidebar mounted. */
 function visible(page: Page, testID: string): Locator {
   return page.locator(`[data-testid="${testID}"]:visible`).first();
@@ -147,10 +240,132 @@ export function usageModal(page: Page): Locator {
   return visible(page, "usage-modal-body");
 }
 
-/** Each pinned window as it reads: its percent and short label, "31% 5h". */
-export async function expectPinnedUsage(page: Page, windows: string[]): Promise<void> {
-  const pinned = usageItem(page).getByTestId("sidebar-usage-pinned-window");
-  await expect(pinned).toHaveText(windows);
+/** The Usage modal's cards, top to bottom, by report id. */
+export async function expectUsageCardOrder(page: Page, reportIds: string[]): Promise<void> {
+  const cards = usageModal(page).locator('[data-testid^="usage-report-"]');
+  await expect(cards).toHaveCount(reportIds.length);
+  await expect
+    .poll(() =>
+      cards.evaluateAll((nodes) =>
+        nodes.map((node) => node.getAttribute("data-testid")?.slice("usage-report-".length)),
+      ),
+    )
+    .toEqual(reportIds);
+}
+
+/** Turns a source on or off from the Sources page in Usage Settings, by report id. */
+export async function setUsageCardOn(page: Page, reportId: string, on: boolean): Promise<void> {
+  await openUsageSources(page);
+  const item = visible(page, `usage-source-toggle-${reportId}`);
+  const checked = (await item.getAttribute("aria-checked")) === "true";
+  if (checked !== on) {
+    await item.click();
+    await expect(item).toHaveAttribute("aria-checked", String(on));
+  }
+  await closeUsageOptions(page);
+}
+
+/** Opens the Sources submenu inside Usage Settings (flyout on wide, in-place page on compact). */
+export async function openUsageSources(page: Page): Promise<void> {
+  await openUsageOptions(page);
+  await visible(page, "usage-options-sources").click();
+  await expect(page.locator('[data-testid^="usage-source-toggle-"]:visible').first()).toBeVisible();
+}
+
+/** Drags a card by its handle until it sits above another card, with the mouse. */
+export async function dragUsageCardAbove(
+  page: Page,
+  reportId: string,
+  targetReportId: string,
+): Promise<void> {
+  const card = usageModal(page).getByTestId(`usage-report-${reportId}`);
+  const target = usageModal(page).getByTestId(`usage-report-${targetReportId}`);
+  await card.hover();
+  const handle = await card.getByTestId("usage-card-drag-handle").boundingBox();
+  const targetBox = await target.boundingBox();
+  if (!handle || !targetBox) throw new Error("Both cards must be on screen to drag.");
+  const x = handle.x + handle.width / 2;
+  await page.mouse.move(x, handle.y + handle.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x, handle.y + handle.height / 2 - 10, { steps: 3 });
+  await page.mouse.move(x, targetBox.y + 4, { steps: 12 });
+  await page.mouse.up();
+}
+
+/**
+ * Starts recording where the cards are painted on every frame after the next mouse release.
+ * Call the returned function to stop and read the frames, each as "id@top" for every card.
+ */
+export async function recordUsageCardPositionsAfterRelease(
+  page: Page,
+): Promise<() => Promise<string[]>> {
+  const recording = await usageModal(page).evaluateHandle((modal) => {
+    const state = { released: false, stopped: false, frames: [] as string[] };
+    const markReleased = () => {
+      state.released = true;
+    };
+    window.addEventListener("mouseup", markReleased, { capture: true, once: true });
+    const recordFrame = () => {
+      if (state.stopped) return;
+      if (state.released) {
+        const cards = Array.from(modal.querySelectorAll('[data-testid^="usage-report-"]'));
+        state.frames.push(
+          cards
+            .map((card) => {
+              const id = card.getAttribute("data-testid")?.slice("usage-report-".length);
+              return `${id}@${Math.round(card.getBoundingClientRect().top)}`;
+            })
+            .join(" "),
+        );
+      }
+      requestAnimationFrame(recordFrame);
+    };
+    requestAnimationFrame(recordFrame);
+    return state;
+  });
+  return () =>
+    recording.evaluate((state) => {
+      state.stopped = true;
+      return state.frames;
+    });
+}
+
+/** Each pinned value as it reads: a percent or amount and its short label, "31% 5h". */
+export async function expectPinnedUsage(page: Page, values: string[]): Promise<void> {
+  const pinned = usageItem(page).getByTestId("sidebar-usage-pinned-value");
+  await expect(pinned).toHaveText(values);
+}
+
+/** Drags the docked sidebar's edge to a page x; the sidebar stops at its own minimum and maximum. */
+export async function resizeSidebarTo(page: Page, x: number): Promise<void> {
+  const handle = page.getByTestId("left-sidebar-resize-handle");
+  const box = (await handle.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x, box.y + box.height / 2, { steps: 10 });
+  await page.mouse.up();
+}
+
+function pinnedValue(page: Page, text: string): Locator {
+  const item = usageItem(page);
+  // The item also holds hidden copies of its values that it measures, without the test id.
+  return item.getByTestId("sidebar-usage-pinned-value").and(item.getByText(text, { exact: true }));
+}
+
+/** One pinned value, by its text, can be seen. */
+export async function expectPinnedValueShown(page: Page, text: string): Promise<void> {
+  await expect(pinnedValue(page, text)).toBeInViewport();
+}
+
+/** One pinned value, by its text, is cut off past the summary's last line. */
+export async function expectPinnedValueCutOff(page: Page, text: string): Promise<void> {
+  await expect(pinnedValue(page, text)).not.toBeInViewport();
+}
+
+/** Every pinned value can be seen: none is cut off at the end of the Usage item. */
+export async function expectEveryPinnedValueShown(page: Page): Promise<void> {
+  const pinned = usageItem(page).getByTestId("sidebar-usage-pinned-value");
+  for (const value of await pinned.all()) await expect(value).toBeInViewport();
 }
 
 /** Without a summary window with data the footer has no Usage item, only the Usage icon. */
@@ -159,15 +374,15 @@ export async function expectNoUsageItem(page: Page): Promise<void> {
   await expect(page.locator('[data-testid="sidebar-usage-icon"]:visible')).toBeVisible();
 }
 
-/** A window row, which is itself the pin toggle: "Claude", "Session". */
-export function pinRow(scope: Locator, source: string, window: string): Locator {
+/** A window or balance row, which is itself the pin toggle: "Claude", "Session". */
+export function pinRow(scope: Locator, source: string, row: string): Locator {
   // The row's label goes on with its percent and reset: "Pin Claude Session, 31% · resets in 2h".
-  return scope.getByRole("checkbox", { name: new RegExp(`^Pin ${source} ${window}, `) });
+  return scope.getByRole("checkbox", { name: new RegExp(`^Pin ${source} ${row}, `) });
 }
 
 /**
  * A report card whose window rows do not pin: no pin toggle, no pin glyph, and nothing focusable
- * but buttons, so no row presses or highlights on hover.
+ * but the header's buttons, so no row presses or highlights on hover.
  */
 export async function expectUnpinnableRows(card: Locator): Promise<void> {
   await expect(card.getByRole("checkbox")).toHaveCount(0);
@@ -197,6 +412,18 @@ export async function openUsageFromIcon(page: Page): Promise<void> {
 /** The footer's Usage item, its summary of pinned windows. */
 export async function openUsageFromItem(page: Page): Promise<void> {
   await usageItem(page).click();
+  await expect(usageModal(page)).toBeVisible();
+}
+
+export async function openUsageFromItemWithPressFeedback(page: Page): Promise<void> {
+  const summary = page.getByRole("button", { name: /^Usage:/ });
+  await summary.hover();
+  const hoveredFill = await summary.evaluate(
+    (element) => getComputedStyle(element).backgroundColor,
+  );
+  await page.mouse.down();
+  await expect(summary).not.toHaveCSS("background-color", hoveredFill);
+  await page.mouse.up();
   await expect(usageModal(page)).toBeVisible();
 }
 
@@ -261,6 +488,19 @@ export async function openUsageOptions(page: Page): Promise<void> {
   await expect(visible(page, "usage-display-used")).toBeVisible();
 }
 
+/** Picks the host Usage shows, from the Host row of its Settings. */
+export async function pickUsageHost(page: Page, serverId: string): Promise<void> {
+  await openUsageOptions(page);
+  await visible(page, "usage-options-host").click();
+  await visible(page, `usage-options-host-${serverId}`).click();
+  await expect(page.getByTestId("usage-display-used")).toHaveCount(0);
+}
+
+/** The host Usage shows, under its title; absent with a single host. */
+export function usageModalHost(page: Page): Locator {
+  return visible(page, "usage-modal-host");
+}
+
 export function usageOptionsSurface(page: Page): Locator {
   return page
     .locator(
@@ -281,6 +521,7 @@ export async function closeUsageOptions(page: Page): Promise<void> {
   await waitForSettledPosition(usageOptionsSurface(page));
   await page.mouse.click(0, 0);
   await expect(page.getByTestId("usage-display-used")).toHaveCount(0);
+  await expect(page.locator('[data-testid^="usage-source-toggle-"]:visible')).toHaveCount(0);
 }
 
 export async function showUsageAs(page: Page, displayAs: "used" | "remaining") {
